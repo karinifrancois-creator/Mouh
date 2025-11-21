@@ -1,0 +1,82 @@
+nom : RDP
+sur:
+  workflow_dispatch :
+emplois :
+  rdp sécurisé :
+    fonctionne sous : la dernière version de Windows
+    délai d'attente (minutes) : 3600
+    mesures:
+      - nom : Configurer les paramètres RDP principaux
+        exécuter : |
+          Définir-PropriétéItem -Chemin 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Nom "fDenyTSConnections" -Valeur 0 -Forcer
+          Définir-PropriétéItem -Chemin 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Nom "UserAuthentication" -Valeur 0 -Forcer
+          Définir-PropriétéItem -Chemin 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Nom "SecurityLayer" -Valeur 0 -Forcer
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Redémarrer-Service -Nom TermService -Forcer
+
+      - Nom : Créer un utilisateur RDP avec un mot de passe statique
+        exécuter : |
+          $password = "admin@123"
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          si (-not (Get-LocalUser -Name "TOOLBOXLAP" -ErrorAction SilentlyContinue)) {
+              Nouvel-UtilisateurLocal -Nom "TOOLBOXLAP" -MotDePasse $securePass -CompteNeverExpires
+          }
+
+          Ajouter-MembreDuGroupeLocal -Groupe « Administrateurs » -Membre « TOOLBOXLAP »
+          Ajouter-MembreDuGroupeLocal -Groupe « Utilisateurs du Bureau à distance » -Membre « TOOLBOXLAP »
+
+          echo "RDP_CREDS=Utilisateur : TOOLBOXLAP | Mot de passe : $password" >> $env:GITHUB_ENV
+
+          si (-not (Get-LocalUser -Name "TOOLBOXLAP")) {
+              Write-Error "Échec de la création de l'utilisateur"
+              sortie 1
+          }
+
+      - nom : Installer Tailscale
+        exécuter : |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Démarrer-Processus msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Supprimer-élément $installerPath -Forcer
+
+      - nom : Établir une connexion à l'échelle de queue
+        exécuter : |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $tsIP = $null
+          $retries = 0
+          tant que (-pas $tsIP -et $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Début-Sommeil -Secondes 5
+              $retries++
+          }
+          si (-not $tsIP) {
+              Write-Error "Adresse IP Tailscale non attribuée. Sortie."
+              sortie 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - nom : Vérifier l’accessibilité RDP
+        exécuter : |
+          Write-Host "Adresse IP de Tailscale : $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          si (-not $testResult.TcpTestSucceeded) {
+              Erreur d'écriture : « Échec de la connexion TCP au port RDP 3389 »
+              sortie 1
+          }
+          Write-Host "Connexion TCP réussie !"
+
+      - nom : Maintenir la connexion
+        exécuter : |
+          Write-Host "`n=== ACCÈS RDP ==="
+          Write-Host "Adresse : $env:TAILSCALE_IP"
+          Écrire-Hôte "Nom d'utilisateur : TOOLBOXLAP"
+          Écrire-Hôte "Mot de passe : admin@123"
+          Write-Host "==================`n"
+          tant que ($true) {
+              Write-Host "[$(Get-Date)] RDP actif - Utilisez Ctrl+C dans le flux de travail pour le terminer"
+              Démarrage-Sommeil -Secondes 300
+          }
